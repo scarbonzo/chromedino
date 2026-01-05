@@ -21,9 +21,9 @@ GAME_OVER_IMAGE_PATH = 'game_over.png'
 DEBUG = False                  # Set to False to hide all windows and boost FPS
 pydirectinput.PAUSE = 0.0      # CRITICAL: Removes the default 0.1s delay
 BUFFER_SIZE = 128000           # Larger buffer to remember more cactus encounters
-BATCH_SIZE = 128               # 64 provides a more stable gradient than 256 for this task
-LEARNING_RATE = 1e-5           # 0.0001 is much safer; prevents weight "explosion"
-LEARNING_STARTS = 10000        # Let the buffer fill with some variety first (5k)
+BATCH_SIZE = 64                # 64 provides a more stable gradient than 256 for this task
+LEARNING_RATE = 1e-4           # 0.0001 is much safer; prevents weight "explosion"
+LEARNING_STARTS = 5000         # Let the buffer fill with some variety first (5k)
 TOTAL_TIMESTEPS = 25000        # 10k is way too low; you'll see progress around 50k-100k (500k)
 EXPLORATION_FINAL_EPS = 0.05   # Lower final exploration for more exploitation
 EXPLORATION_FRACTION = 0.2     # Fraction of total timesteps for exploration decay
@@ -80,12 +80,12 @@ class DinoGame(gym.Env): # FIX 1: Inherit from gym.Env
         return len(loc[0]) > 0
     
     def step(self, action):
-            reward = 1  # Survival reward
+            reward = 1.0  # Survival reward
             
             if action == 1:  # Jump
                 pydirectinput.press('space')
                 # Only penalize the ATTEMPT to jump, not the duration of the jump
-                reward -= 0.80  
+                reward -= 0.8
             elif action == 2:  # Duck
                 pydirectinput.press('down')
                 # Ducking is usually safe, maybe a tiny penalty to prevent spam
@@ -108,7 +108,7 @@ class DinoGame(gym.Env): # FIX 1: Inherit from gym.Env
         
         while self.get_done():
             pydirectinput.press('space')
-            time.sleep(0.1)
+            time.sleep(0.05)
             
         return self.get_observation(), {} # Reset also returns info dict
 
@@ -126,11 +126,32 @@ class TrainLoggingCallback(BaseCallback):
             print(f"Episode Reward: {reward}")
         return True
 
+class SimpleSkipEnv(gym.Wrapper):
+    def __init__(self, env, skip=4):
+        super().__init__(env)
+        self._skip = skip
+
+    def step(self, action):
+        total_reward = 0.0
+        terminated = False
+        truncated = False
+        info = {}
+        for _ in range(self._skip):
+            obs, reward, terminated, truncated, info = self.env.step(action)
+            total_reward += reward
+            if terminated or truncated:
+                break
+        return obs, total_reward, terminated, truncated, info
+
+    def reset(self, **kwargs):
+        return self.env.reset(**kwargs)
+    
 if __name__ == "__main__":
     time.sleep(3)  # Time to switch to the game window
 
     # 1. Create and wrap the environment
     env = DinoGame()
+    env = SimpleSkipEnv(env, skip=4)
     env = Monitor(env) 
     env = DummyVecEnv([lambda: env])
     env = VecFrameStack(env, n_stack=4)
