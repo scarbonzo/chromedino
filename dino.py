@@ -13,42 +13,61 @@ from stable_baselines3.common.monitor import Monitor
 from stable_baselines3.common.callbacks import BaseCallback
 
 # ... (Keep your region constants here) ...
-GAME_REGION = {'top': 220, 'left': 500, 'width': 560, 'height': 70}
+GAME_REGION = {'top': 250, 'left': 608, 'width': 550, 'height': 40}
 GAME_OVER_REGION = {'top': 200, 'left': 760, 'width': 200, 'height': 25}
 GAME_OVER_IMAGE_PATH = 'game_over.png'
 
-# Constants
-BUFFER_SIZE = 5000000    # Larger buffer to remember more cactus encounters
-BATCH_SIZE = 64          # 64 provides a more stable gradient than 256 for this task
-LEARNING_RATE = 1e-4     # 0.0001 is much safer; prevents weight "explosion"
-LEARNING_STARTS = 5000  # Let the buffer fill with some variety first (5k)
-TOTAL_TIMESTEPS = 50000 # 10k is way too low; you'll see progress around 50k-100k (500k)
+# Settings and Constants
+DEBUG = False                  # Set to False to hide all windows and boost FPS
+pydirectinput.PAUSE = 0.0      # CRITICAL: Removes the default 0.1s delay
+BUFFER_SIZE = 128000           # Larger buffer to remember more cactus encounters
+BATCH_SIZE = 128               # 64 provides a more stable gradient than 256 for this task
+LEARNING_RATE = 1e-5           # 0.0001 is much safer; prevents weight "explosion"
+LEARNING_STARTS = 10000        # Let the buffer fill with some variety first (5k)
+TOTAL_TIMESTEPS = 25000        # 10k is way too low; you'll see progress around 50k-100k (500k)
+EXPLORATION_FINAL_EPS = 0.05   # Lower final exploration for more exploitation
+EXPLORATION_FRACTION = 0.2     # Fraction of total timesteps for exploration decay
+TARGET_UPDATE_INTERVAL = 1000  # More frequent target network updates
 
 class DinoGame(gym.Env): # FIX 1: Inherit from gym.Env
     def __init__(self):
         super().__init__()
-        self.observation_space = Box(low=0, high=255, shape=(42, 42, 1), dtype=np.uint8)
-        self.action_space = Discrete(3)
+        self.observation_space = Box(low=0, high=255, shape=(84, 84, 1), dtype=np.uint8)
+        self.action_space = Discrete(2)
         self.game_location = GAME_REGION
         self.done_location = GAME_OVER_REGION
         self.game_over_ref = cv2.imread(GAME_OVER_IMAGE_PATH)
         self.cap = mss.mss()
+        self.monitor = GAME_REGION
+        self.frame_count = 0
+
+        # Only setup windows if DEBUG is on
+        if DEBUG:
+            cv2.namedWindow('Raw View')
+            cv2.namedWindow('AI Vision')
+            cv2.moveWindow('Raw View', 1750, 200)
+            cv2.moveWindow('AI Vision', 1750, 300)
 
     def get_observation(self):
-        # 1. Capture and Grayscale
-        raw = self.cap.grab(self.game_location)
-        game_raw = np.array(raw)[:, :, :3]
+        self.frame_count += 1
+        # 1. Capture Raw (Always needed)
+        sct_img = self.cap.grab(self.monitor)
+        game_raw = np.array(sct_img)[:, :, :3]
+        
+        # 2. Processing (Always needed)
         game_gray = cv2.cvtColor(game_raw, cv2.COLOR_BGR2GRAY)
-        
-        # 2. Resize to 84x84 (Crucial for the CNN Policy)
-        # This reduces pixels from 44,400 down to 7,056
-        resized = cv2.resize(game_gray, (42, 42), interpolation=cv2.INTER_AREA)
-        
-        # 3. Binary Threshold (High Contrast)
-        # Anything light gray becomes white (0), anything dark becomes black (255)
-        # This makes obstacles extremely "loud" to the AI
+        resized = cv2.resize(game_gray, (84, 84), interpolation=cv2.INTER_LINEAR)
         _, thresholded = cv2.threshold(resized, 150, 255, cv2.THRESH_BINARY_INV)
         
+        # 3. Visualization (SKIPPED if DEBUG is False)
+        if DEBUG and self.frame_count % 5 == 0:
+            # We only do these heavy operations if we actually need to see them
+            viewable_ai = cv2.resize(thresholded, (250, 250), interpolation=cv2.INTER_NEAREST)
+            cv2.imshow('Raw View', game_raw)
+            cv2.imshow('AI Vision', viewable_ai)
+            if cv2.waitKey(1) & 0xFF == ord('q'):
+                self.close()
+
         return np.expand_dims(thresholded, axis=-1)
 
     def get_done(self):
@@ -56,27 +75,29 @@ class DinoGame(gym.Env): # FIX 1: Inherit from gym.Env
         game_over_img = np.array(raw)[:, :, :3]
         
         res = cv2.matchTemplate(game_over_img, self.game_over_ref, cv2.TM_CCOEFF_NORMED)
-        threshold = 0.8
+        threshold = 0.7
         loc = np.where(res >= threshold)
         return len(loc[0]) > 0
     
     def step(self, action):
-        if action == 1:
-            pydirectinput.press('space')
-        elif action == 2:
-            # REMOVED: time.sleep(0.1) 
-            # We use a quick tap to prevent the agent from being "blind"
-            pydirectinput.press('down') 
+            reward = 1  # Survival reward
+            
+            if action == 1:  # Jump
+                pydirectinput.press('space')
+                # Only penalize the ATTEMPT to jump, not the duration of the jump
+                reward -= 0.80  
+            elif action == 2:  # Duck
+                pydirectinput.press('down')
+                # Ducking is usually safe, maybe a tiny penalty to prevent spam
+                reward -= 0.1 
 
-        observation = self.get_observation()
-        terminated = self.get_done()
-        
-        # Higher penalty to make death "sting" more
-        reward = 1 if not terminated else -100
-
-        return observation, reward, terminated, False, {}
-        
-        return observation, reward, terminated, truncated, info
+            observation = self.get_observation()
+            terminated = self.get_done()
+            
+            if terminated:
+                reward = -1000 # Keep the death penalty high
+            
+            return observation, reward, terminated, False, {}
     
     def reset(self, seed=None, options=None):
         super().reset(seed=seed)
@@ -128,7 +149,9 @@ if __name__ == "__main__":
             learning_starts=LEARNING_STARTS,
             learning_rate=LEARNING_RATE, 
             batch_size=BATCH_SIZE,
-            exploration_fraction=0.5 
+            exploration_final_eps=EXPLORATION_FINAL_EPS,
+            exploration_fraction=EXPLORATION_FRACTION,
+            target_update_interval=TARGET_UPDATE_INTERVAL,
         )
 
     # 3. Train (THIS WAS MISSING)
@@ -137,7 +160,7 @@ if __name__ == "__main__":
     
     # Use a higher number here. 10,000 is only about 2 minutes of gameplay.
     # Try 100,000 for a solid first training session.
-    model.learn(total_timesteps=200000, callback=callback)
+    model.learn(total_timesteps=TOTAL_TIMESTEPS, callback=callback)
 
     # 4. Save
     model.save("dino_model_v1")
