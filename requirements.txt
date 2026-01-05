@@ -1,0 +1,6 @@
+numpy
+opencv-python
+mss
+gymnasium
+pydirectinput
+stable-baselines3
